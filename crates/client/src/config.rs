@@ -1,14 +1,42 @@
 //! Sync config, status, and wire view types shared by desktop and mobile.
 //!
-//! Config files hold device secrets; callers pass the app data directory and
-//! the file is written with 0600 permissions on Unix. Android app data is
-//! already sandboxed per app.
+//! Config files hold device secrets. The app installs a [`ConfigProtector`]
+//! backed by the OS keyring (desktop) or Android Keystore (mobile); the file is
+//! then sealed with that protector and written with 0600 permissions on Unix.
+//! Without a protector the file stays plaintext for harnesses and tests.
 
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use kurobar_protocol::crypto::{b64_encode, b64_to_32, random_bytes};
+
+/// File prefix for a sealed config. Plaintext configs start with `{`.
+pub const CONFIG_MAGIC: &[u8] = b"KUROBAR-SYNC-1\n";
+
+/// Encrypts and decrypts the config file at rest.
+///
+/// The protector may use a key that never leaves the platform secure store
+/// (Android Keystore) or an OS keyring; the shared client only sees opaque
+/// bytes.
+pub trait ConfigProtector: Send + Sync {
+    fn label(&self) -> &'static str;
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, String>;
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String>;
+}
+
+static PROTECTOR: OnceLock<Box<dyn ConfigProtector>> = OnceLock::new();
+
+/// Installs the process-wide protector. Returns false when one already exists.
+pub fn install_protector(protector: Box<dyn ConfigProtector>) -> bool {
+    PROTECTOR.set(protector).is_ok()
+}
+
+/// Label of the installed protector (`os-keyring`, `android-keystore`, ...).
+pub fn protection_label() -> Option<&'static str> {
+    PROTECTOR.get().map(|protector| protector.label())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct EpochKey {
@@ -40,30 +68,88 @@ impl SyncConfig {
     }
 
     pub fn load(config_dir: &Path) -> Result<Option<Self>, String> {
+        Self::load_with(
+            config_dir,
+            PROTECTOR.get().map(|protector| protector.as_ref()),
+        )
+    }
+
+    /// Load using an explicit protector. Tests and harnesses pass `None` to
+    /// read and write plaintext files.
+    pub fn load_with(
+        config_dir: &Path,
+        protector: Option<&dyn ConfigProtector>,
+    ) -> Result<Option<Self>, String> {
         let path = Self::path(config_dir);
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(format!("read sync config: {error}")),
         };
-        serde_json::from_str(&raw)
-            .map(|mut config: Self| {
-                config.normalize_keys();
-                Some(config)
-            })
-            .map_err(|error| format!("parse sync config: {error}"))
+        let sealed = bytes.starts_with(CONFIG_MAGIC);
+        let raw = if sealed {
+            let protector = protector.ok_or_else(|| {
+                "sync config is encrypted, but secure storage is not available".to_string()
+            })?;
+            protector
+                .open(&bytes[CONFIG_MAGIC.len()..])
+                .map_err(|error| format!("decrypt sync config: {error}"))?
+        } else {
+            bytes
+        };
+        let raw = String::from_utf8(raw).map_err(|error| format!("parse sync config: {error}"))?;
+        let mut config: Self =
+            serde_json::from_str(&raw).map_err(|error| format!("parse sync config: {error}"))?;
+        config.normalize_keys();
+        // Migrate a legacy plaintext config as soon as secure storage exists.
+        if !sealed && protector.is_some() {
+            config.save_with(config_dir, protector)?;
+        }
+        Ok(Some(config))
     }
 
     pub fn save(&self, config_dir: &Path) -> Result<(), String> {
+        self.save_with(
+            config_dir,
+            PROTECTOR.get().map(|protector| protector.as_ref()),
+        )
+    }
+
+    /// Save using an explicit protector. `None` writes a plaintext 0600 file.
+    pub fn save_with(
+        &self,
+        config_dir: &Path,
+        protector: Option<&dyn ConfigProtector>,
+    ) -> Result<(), String> {
         fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
         let path = Self::path(config_dir);
-        let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, raw).map_err(|e| e.to_string())?;
+        let raw = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let bytes = match protector {
+            Some(protector) => {
+                let mut sealed = CONFIG_MAGIC.to_vec();
+                sealed.extend(
+                    protector
+                        .seal(&raw)
+                        .map_err(|error| format!("encrypt sync config: {error}"))?,
+                );
+                sealed
+            }
+            None => raw,
+        };
+        let tmp = config_dir.join("sync.json.tmp");
+        fs::write(&tmp, &bytes).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                fs::remove_file(&path).map_err(|e| e.to_string())?;
+            }
+        }
+        fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -172,6 +258,9 @@ pub struct SyncStatus {
     pub pending_outbox: i64,
     pub last_sync_at: Option<i64>,
     pub error: Option<String>,
+    /// Where the sync config secrets live (`os-keyring`, `android-keystore`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protection: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +385,56 @@ mod tests {
         }
         SyncConfig::delete(&dir).unwrap();
         assert!(SyncConfig::load(&dir).unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct XorProtector;
+
+    impl ConfigProtector for XorProtector {
+        fn label(&self) -> &'static str {
+            "test-xor"
+        }
+
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(plaintext.iter().map(|byte| byte ^ 0x5a).collect())
+        }
+
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+            Ok(sealed.iter().map(|byte| byte ^ 0x5a).collect())
+        }
+    }
+
+    #[test]
+    fn sealed_config_round_trip_and_migration() {
+        let dir =
+            std::env::temp_dir().join(format!("kurobar-config-sealed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let protector = XorProtector;
+        let config = config();
+
+        config.save_with(&dir, Some(&protector)).unwrap();
+        let bytes = fs::read(SyncConfig::path(&dir)).unwrap();
+        assert!(bytes.starts_with(CONFIG_MAGIC));
+        assert!(!bytes.windows(8).any(|window| window == b"spc_demo"));
+        let loaded = SyncConfig::load_with(&dir, Some(&protector))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.space_id, config.space_id);
+        assert_eq!(loaded.ed25519_secret, config.ed25519_secret);
+
+        // A plaintext config left by an older build is migrated on load.
+        config.save_with(&dir, None).unwrap();
+        let bytes = fs::read(SyncConfig::path(&dir)).unwrap();
+        assert!(bytes.starts_with(b"{"));
+        let loaded = SyncConfig::load_with(&dir, Some(&protector))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.device_id, config.device_id);
+        let bytes = fs::read(SyncConfig::path(&dir)).unwrap();
+        assert!(bytes.starts_with(CONFIG_MAGIC));
+
+        // Without a protector the sealed file is refused, never guessed at.
+        assert!(SyncConfig::load_with(&dir, None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

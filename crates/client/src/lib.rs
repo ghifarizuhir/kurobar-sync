@@ -16,7 +16,10 @@ pub mod pairing;
 pub mod presence;
 
 pub use client::RelayClient;
-pub use config::{EpochKey, SyncConfig, SyncReport, SyncStatus};
+pub use config::{
+    install_protector, protection_label, ConfigProtector, EpochKey, SyncConfig, SyncReport,
+    SyncStatus, CONFIG_MAGIC,
+};
 pub use engine::{SyncEngine, CURSOR_KEY};
 pub use keys::{rotate_space_key, sync_epoch_keys};
 pub use pairing::{
