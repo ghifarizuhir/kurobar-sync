@@ -11,12 +11,14 @@
 pub mod client;
 pub mod config;
 pub mod engine;
+pub mod keys;
 pub mod pairing;
 pub mod presence;
 
 pub use client::RelayClient;
-pub use config::{SyncConfig, SyncReport, SyncStatus};
+pub use config::{EpochKey, SyncConfig, SyncReport, SyncStatus};
 pub use engine::{SyncEngine, CURSOR_KEY};
+pub use keys::{rotate_space_key, sync_epoch_keys};
 pub use pairing::{
     approve_pending, ensure_host_config, map_pairing_status, pair_uri, JoinOutcome, JoinSession,
     PairUri,

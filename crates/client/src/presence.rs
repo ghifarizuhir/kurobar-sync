@@ -12,6 +12,8 @@ use kurobar_protocol::crypto::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::config::SyncConfig;
+
 pub const STATUS_PROTOCOL_VERSION: u32 = 1;
 pub const STATUS_KIND_NOTCH: &str = "notch";
 
@@ -212,6 +214,72 @@ pub fn open_command(
 
 pub fn sender_public(value: &str) -> Result<[u8; 32], String> {
     b64_to_32(value, "sender ed25519 key")
+}
+
+fn config_keys(config: &SyncConfig) -> Vec<[u8; 32]> {
+    let mut keys: Vec<(u32, [u8; 32])> = config
+        .space_keys
+        .iter()
+        .filter_map(|entry| {
+            b64_to_32(&entry.key, "space_key")
+                .ok()
+                .map(|key| (entry.epoch, key))
+        })
+        .collect();
+    if keys.is_empty() {
+        if let Ok(key) = config.space_key() {
+            keys.push((config.epoch, key));
+        }
+    }
+    keys.sort_by_key(|(epoch, _)| std::cmp::Reverse(*epoch));
+    keys.into_iter().map(|(_, key)| key).collect()
+}
+
+/// Try every known epoch key. Status blobs do not carry an epoch; after a
+/// rotation the new key is tried first and old blobs still decrypt.
+pub fn open_status_with_config(
+    config: &SyncConfig,
+    sender_public: &[u8; 32],
+    device_id: &str,
+    kind: &str,
+    updated_at: i64,
+    blob: &SealedBlob,
+) -> Result<StatusPayload, String> {
+    let mut last = "no space keys".to_string();
+    for key in config_keys(config) {
+        match open_status(&key, sender_public, device_id, kind, updated_at, blob) {
+            Ok(payload) => return Ok(payload),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+pub fn open_command_with_config(
+    config: &SyncConfig,
+    sender_public: &[u8; 32],
+    from_device: &str,
+    target_device: &str,
+    command_id: &str,
+    created_at: i64,
+    blob: &SealedBlob,
+) -> Result<RemoteCommand, String> {
+    let mut last = "no space keys".to_string();
+    for key in config_keys(config) {
+        match open_command(
+            &key,
+            sender_public,
+            from_device,
+            target_device,
+            command_id,
+            created_at,
+            blob,
+        ) {
+            Ok(command) => return Ok(command),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
 }
 
 #[cfg(test)]

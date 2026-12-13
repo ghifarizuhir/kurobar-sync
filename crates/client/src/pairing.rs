@@ -5,7 +5,8 @@
 //! X25519 shared secret, and the host wraps the space key after approval.
 
 use kurobar_protocol::crypto::{
-    b64_to_32, sas_code, unwrap_space_key, wrap_space_key, x25519_shared, DeviceKeypair,
+    b64_to_32, sas_code, unwrap_space_key, wrap_epoch_key, wrap_space_key, x25519_shared,
+    DeviceKeypair,
 };
 use kurobar_store::ensure_device_id;
 use rusqlite::Connection;
@@ -14,7 +15,8 @@ use std::sync::{Arc, Mutex};
 
 use super::client::{pending_device_public, PairingStatusRaw, RelayClient};
 use super::config::{
-    encode, new_device_keys, new_space_key, JoinStart, PairingStatus, PendingDeviceView, SyncConfig,
+    encode, new_device_keys, new_space_key, EpochKey, JoinStart, PairingStatus, PendingDeviceView,
+    SyncConfig,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +98,36 @@ pub async fn approve_pending(config: &SyncConfig, pairing_id: &str) -> Result<()
     let peer = b64_to_32(&pending.x25519_pub, "pending x25519 key")?;
     let shared = x25519_shared(&config.x25519_secret()?, &peer);
     let wrapped = wrap_space_key(&shared, pairing_id, &config.space_key()?)?;
-    client.approve_pairing(pairing_id, &wrapped).await
+    client.approve_pairing(pairing_id, &wrapped).await?;
+
+    // Give the new device the older epoch keys as well so it can read history.
+    // The current key is already delivered through the pairing response.
+    let current_epoch = config.current_epoch();
+    for entry in &config.space_keys {
+        if entry.epoch >= current_epoch {
+            continue;
+        }
+        let Ok(key) = b64_to_32(&entry.key, "space_key") else {
+            continue;
+        };
+        let Ok(wrapped) = wrap_epoch_key(
+            &shared,
+            &config.space_id,
+            entry.epoch,
+            &pending.device_id,
+            &key,
+        ) else {
+            continue;
+        };
+        let _ = client
+            .upload_keys(
+                &config.space_id,
+                entry.epoch,
+                &[(pending.device_id.clone(), wrapped)],
+            )
+            .await;
+    }
+    Ok(())
 }
 
 /// Create the local space on first pairing, or return the existing config.
@@ -116,7 +147,7 @@ pub async fn ensure_host_config(
         ensure_device_id(&conn)?
     };
     let keys = new_device_keys();
-    let space_key = new_space_key();
+    let space_key = encode(&new_space_key());
     let mut config = SyncConfig {
         relay_url: relay_url.trim_end_matches('/').to_string(),
         space_id: String::new(),
@@ -127,8 +158,12 @@ pub async fn ensure_host_config(
         ed25519_public: encode(&keys.ed25519_public),
         x25519_secret: encode(&keys.x25519_secret),
         x25519_public: encode(&keys.x25519_public),
-        space_key: encode(&space_key),
+        space_key: space_key.clone(),
         epoch: 1,
+        space_keys: vec![EpochKey {
+            epoch: 1,
+            key: space_key,
+        }],
     };
     let client = RelayClient::new(&config)?;
     let space_id = client
@@ -183,6 +218,7 @@ impl JoinSession {
             x25519_public: encode(&keys.x25519_public),
             space_key: String::new(),
             epoch: 1,
+            space_keys: Vec::new(),
         };
         let client = RelayClient::new(&temp)?;
         let joined = client
@@ -228,9 +264,16 @@ impl JoinSession {
                 let wrapped = status
                     .wrapped_key
                     .ok_or_else(|| "approved without wrapped key".to_string())?;
-                let space_key = unwrap_space_key(&self.shared, &self.pairing_id, &wrapped)?;
+                let space_key =
+                    encode(&unwrap_space_key(&self.shared, &self.pairing_id, &wrapped)?);
+                let epoch = status.wrapped_epoch.unwrap_or(1).max(1) as u32;
                 let config = SyncConfig {
-                    space_key: encode(&space_key),
+                    space_key: space_key.clone(),
+                    epoch,
+                    space_keys: vec![EpochKey {
+                        epoch,
+                        key: space_key,
+                    }],
                     ..self.config.clone()
                 };
                 Ok(JoinOutcome::Approved(Box::new(config)))

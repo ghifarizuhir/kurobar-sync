@@ -239,6 +239,53 @@ pub fn unwrap_space_key(
         .map_err(|_| "unwrapped key must be 32 bytes".to_string())
 }
 
+/// Wrap a rotated space key for one target device.
+///
+/// `shared` is X25519 between the rotating device and the target. The target
+/// id and epoch are bound into both the HKDF info and the AEAD associated
+/// data, so a wrapped key cannot be moved to another device or epoch.
+pub fn wrap_epoch_key(
+    shared: &[u8; 32],
+    space_id: &str,
+    epoch: u32,
+    target_device_id: &str,
+    space_key: &[u8; 32],
+) -> Result<String, String> {
+    let info = format!("epoch:{space_id}:{epoch}:{target_device_id}");
+    let aad = format!("kurobar-epoch-key-v1:{space_id}:{epoch}:{target_device_id}");
+    let wrapping_key = derive_key(shared, &info);
+    let (nonce, ciphertext) = encrypt_payload(&wrapping_key, aad.as_bytes(), space_key)?;
+    let mut wrapped = b64_decode(&nonce)?;
+    wrapped.extend_from_slice(&b64_decode(&ciphertext)?);
+    Ok(b64_encode(&wrapped))
+}
+
+pub fn unwrap_epoch_key(
+    shared: &[u8; 32],
+    space_id: &str,
+    epoch: u32,
+    target_device_id: &str,
+    wrapped_b64: &str,
+) -> Result<[u8; 32], String> {
+    let wrapped = b64_decode(wrapped_b64)?;
+    if wrapped.len() <= NONCE_BYTES {
+        return Err("wrapped epoch key is too short".into());
+    }
+    let (nonce, ciphertext) = wrapped.split_at(NONCE_BYTES);
+    let info = format!("epoch:{space_id}:{epoch}:{target_device_id}");
+    let aad = format!("kurobar-epoch-key-v1:{space_id}:{epoch}:{target_device_id}");
+    let wrapping_key = derive_key(shared, &info);
+    let plaintext = decrypt_payload(
+        &wrapping_key,
+        aad.as_bytes(),
+        &b64_encode(nonce),
+        &b64_encode(ciphertext),
+    )?;
+    plaintext
+        .try_into()
+        .map_err(|_| "unwrapped epoch key must be 32 bytes".to_string())
+}
+
 pub fn sas_code(shared: &[u8; 32], pairing_id: &str) -> String {
     let key = derive_key(shared, &format!("sas:{pairing_id}"));
     let value = u32::from_be_bytes([key[0], key[1], key[2], key[3]]) % 1_000_000;
@@ -337,5 +384,22 @@ mod tests {
 
         let ws = ws_auth_message("spc", "dev", 123, "n");
         assert_eq!(ws, ws_auth_message("spc", "dev", 123, "n"));
+    }
+
+    #[test]
+    fn epoch_key_round_trip_and_binding() {
+        let a = generate_device_keypair();
+        let b = generate_device_keypair();
+        let shared_a = x25519_shared(&a.x25519_secret, &b.x25519_public);
+        let shared_b = x25519_shared(&b.x25519_secret, &a.x25519_public);
+        let space_key = [3u8; 32];
+        let wrapped = wrap_epoch_key(&shared_a, "spc_1", 2, "dev_b", &space_key).unwrap();
+        assert_eq!(
+            unwrap_epoch_key(&shared_b, "spc_1", 2, "dev_b", &wrapped).unwrap(),
+            space_key
+        );
+        assert!(unwrap_epoch_key(&shared_b, "spc_1", 3, "dev_b", &wrapped).is_err());
+        assert!(unwrap_epoch_key(&shared_b, "spc_1", 2, "dev_c", &wrapped).is_err());
+        assert!(unwrap_epoch_key(&shared_b, "spc_2", 2, "dev_b", &wrapped).is_err());
     }
 }

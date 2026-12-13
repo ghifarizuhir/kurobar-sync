@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use super::client::RelayClient;
 use super::config::{SyncConfig, SyncReport};
+use super::keys::sync_epoch_keys;
 
 pub const CURSOR_KEY: &str = "sync_cursor";
 
@@ -49,6 +50,16 @@ impl SyncEngine {
             .unwrap_or(0))
     }
 
+    pub fn config(&self) -> &SyncConfig {
+        &self.config
+    }
+
+    /// Fetch and merge any rotated epoch keys. Returns true if the config
+    /// changed and should be persisted.
+    pub async fn refresh_keys(&mut self) -> Result<bool, String> {
+        sync_epoch_keys(&mut self.config, &self.client).await
+    }
+
     pub async fn flush_outbox(&self) -> Result<usize, String> {
         let pending: Vec<OutboxRow> = {
             let conn = self.db.lock().map_err(|e| e.to_string())?;
@@ -60,6 +71,7 @@ impl SyncEngine {
 
         let space_key = self.config.space_key()?;
         let secret = self.config.ed25519_secret()?;
+        let epoch = self.config.current_epoch();
         let mut envelopes = Vec::with_capacity(pending.len());
         for row in &pending {
             let entity: EntityType = row
@@ -72,7 +84,7 @@ impl SyncEngine {
                 op_id: row.op_id.clone(),
                 space_id: self.config.space_id.clone(),
                 device_id: self.config.device_id.clone(),
-                epoch: self.config.epoch,
+                epoch,
                 entity,
                 entity_id: row.entity_id.clone(),
                 kind,
@@ -117,12 +129,12 @@ impl SyncEngine {
         Ok(pending.len())
     }
 
-    pub async fn pull_ops(&self) -> Result<SyncReport, String> {
+    pub async fn pull_ops(&mut self) -> Result<SyncReport, String> {
         let mut devices = self.device_keys().await?;
-        let space_key = self.config.space_key()?;
         let mut cursor = self.cursor()?;
         let mut pulled = 0usize;
         let mut applied = 0usize;
+        let mut keys_updated = false;
         let mut updated = HashSet::new();
 
         loop {
@@ -146,6 +158,15 @@ impl SyncEngine {
                 };
                 verify_envelope(&public, envelope)?;
                 let header = envelope.header_bytes()?;
+                let space_key = match self.config.key_for_epoch(envelope.epoch) {
+                    Some(key) => key,
+                    None => {
+                        keys_updated |= self.refresh_keys().await?;
+                        self.config
+                            .key_for_epoch(envelope.epoch)
+                            .ok_or_else(|| format!("no space key for epoch {}", envelope.epoch))?
+                    }
+                };
                 let plaintext =
                     decrypt_payload(&space_key, &header, &envelope.nonce, &envelope.ciphertext)?;
 
@@ -206,14 +227,17 @@ impl SyncEngine {
             pushed: 0,
             pulled,
             applied,
+            keys_updated,
             updated: updated.into_iter().collect(),
         })
     }
 
-    pub async fn sync_once(&self) -> Result<SyncReport, String> {
+    pub async fn sync_once(&mut self) -> Result<SyncReport, String> {
+        let keys_updated = self.refresh_keys().await?;
         let pushed = self.flush_outbox().await?;
         let mut report = self.pull_ops().await?;
         report.pushed = pushed;
+        report.keys_updated |= keys_updated;
         Ok(report)
     }
 

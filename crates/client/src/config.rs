@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 
 use kurobar_protocol::crypto::{b64_encode, b64_to_32, random_bytes};
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EpochKey {
+    pub epoch: u32,
+    pub key: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SyncConfig {
     pub relay_url: String,
@@ -23,6 +29,9 @@ pub struct SyncConfig {
     pub x25519_public: String,
     pub space_key: String,
     pub epoch: u32,
+    /// Newest key is current; older epochs stay for decrypting history.
+    #[serde(default)]
+    pub space_keys: Vec<EpochKey>,
 }
 
 impl SyncConfig {
@@ -38,7 +47,10 @@ impl SyncConfig {
             Err(error) => return Err(format!("read sync config: {error}")),
         };
         serde_json::from_str(&raw)
-            .map(Some)
+            .map(|mut config: Self| {
+                config.normalize_keys();
+                Some(config)
+            })
             .map_err(|error| format!("parse sync config: {error}"))
     }
 
@@ -71,8 +83,80 @@ impl SyncConfig {
         b64_to_32(&self.x25519_secret, "x25519_secret")
     }
 
+    /// Current (highest) epoch key. Falls back to the legacy `space_key`.
     pub fn space_key(&self) -> Result<[u8; 32], String> {
+        if let Some(entry) = self.space_keys.iter().max_by_key(|entry| entry.epoch) {
+            return b64_to_32(&entry.key, "space_key");
+        }
         b64_to_32(&self.space_key, "space_key")
+    }
+
+    pub fn current_epoch(&self) -> u32 {
+        self.space_keys
+            .iter()
+            .map(|entry| entry.epoch)
+            .max()
+            .unwrap_or(self.epoch)
+    }
+
+    pub fn key_for_epoch(&self, epoch: u32) -> Option<[u8; 32]> {
+        if let Some(entry) = self.space_keys.iter().find(|entry| entry.epoch == epoch) {
+            return b64_to_32(&entry.key, "space_key").ok();
+        }
+        if epoch == self.epoch {
+            return b64_to_32(&self.space_key, "space_key").ok();
+        }
+        None
+    }
+
+    pub fn has_key(&self, epoch: u32) -> bool {
+        self.key_for_epoch(epoch).is_some()
+    }
+
+    pub fn add_space_key(&mut self, epoch: u32, key: String) {
+        if let Some(existing) = self
+            .space_keys
+            .iter_mut()
+            .find(|entry| entry.epoch == epoch)
+        {
+            existing.key = key;
+        } else {
+            self.space_keys.push(EpochKey { epoch, key });
+        }
+        self.normalize_keys();
+    }
+
+    /// Keep `space_key`/`epoch` pointing at the newest entry so older builds
+    /// and logs still see the active key.
+    pub fn normalize_keys(&mut self) {
+        if self.space_keys.is_empty() && !self.space_key.is_empty() {
+            self.space_keys.push(EpochKey {
+                epoch: self.epoch.max(1),
+                key: self.space_key.clone(),
+            });
+        }
+        if !self.space_key.is_empty()
+            && !self
+                .space_keys
+                .iter()
+                .any(|entry| entry.epoch == self.epoch)
+        {
+            self.space_keys.push(EpochKey {
+                epoch: self.epoch.max(1),
+                key: self.space_key.clone(),
+            });
+        }
+        if let Some(current) = self
+            .space_keys
+            .iter()
+            .max_by_key(|entry| entry.epoch)
+            .cloned()
+        {
+            self.epoch = current.epoch;
+            self.space_key = current.key;
+        }
+        self.space_keys.sort_by_key(|entry| entry.epoch);
+        self.space_keys.dedup_by_key(|entry| entry.epoch);
     }
 }
 
@@ -140,6 +224,8 @@ pub struct SyncReport {
     pub pushed: usize,
     pub pulled: usize,
     pub applied: usize,
+    #[serde(default)]
+    pub keys_updated: bool,
     pub updated: Vec<String>,
 }
 
@@ -185,6 +271,7 @@ mod tests {
             x25519_public: encode(&[4u8; 32]),
             space_key: encode(&[5u8; 32]),
             epoch: 1,
+            space_keys: vec![],
         }
     }
 

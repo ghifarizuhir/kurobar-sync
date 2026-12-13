@@ -5,7 +5,8 @@ Shared Rust data and protocol layer for KuroBar desktop and Android.
 - `crates/protocol` — wire types, HLC, Ed25519/X25519/XChaCha20 crypto.
 - `crates/store` — SQLite schema, migrations, CRUD, reminder parser, outbox.
 - `crates/client` — relay HTTP client, sync engine (outbox pump + HLC apply),
-  pairing/join session, and encrypted presence/remote-command payloads.
+  pairing/join session, epoch key rotation, and encrypted presence/remote-command
+  payloads.
 
 Consumers:
 

@@ -36,6 +36,7 @@ pub struct PairingStatusRaw {
     pub expires_at: String,
     pub pending_device: Option<PendingDeviceRaw>,
     pub wrapped_key: Option<String>,
+    pub wrapped_epoch: Option<i32>,
     pub peer_x25519_pub: Option<String>,
 }
 
@@ -128,6 +129,18 @@ pub struct CommandsResponse {
     pub commands: Vec<CommandRecord>,
     pub next: i64,
     pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct WrappedKeyRecord {
+    pub epoch: i32,
+    pub wrapped_key: String,
+    pub from_device_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeysResponse {
+    keys: Vec<WrappedKeyRecord>,
 }
 
 pub struct RelayClient {
@@ -418,6 +431,34 @@ impl RelayClient {
             "/v1/spaces/{space_id}/commands?since={since}&limit={limit}"
         ))
         .await
+    }
+
+    pub async fn keys(&self, space_id: &str) -> Result<Vec<WrappedKeyRecord>, String> {
+        let response: KeysResponse = self
+            .auth_get(&format!("/v1/spaces/{space_id}/keys"))
+            .await?;
+        Ok(response.keys)
+    }
+
+    pub async fn upload_keys(
+        &self,
+        space_id: &str,
+        epoch: u32,
+        keys: &[(String, String)],
+    ) -> Result<(), String> {
+        let entries: Vec<Value> = keys
+            .iter()
+            .map(|(device_id, wrapped_key)| {
+                json!({ "device_id": device_id, "wrapped_key": wrapped_key })
+            })
+            .collect();
+        let _: Value = self
+            .auth_post(
+                &format!("/v1/spaces/{space_id}/keys"),
+                json!({ "epoch": epoch, "keys": entries }),
+            )
+            .await?;
+        Ok(())
     }
 }
 
