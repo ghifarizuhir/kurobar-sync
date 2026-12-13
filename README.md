@@ -1,0 +1,23 @@
+# kurobar-sync
+
+Shared Rust data and protocol layer for KuroBar desktop and Android.
+
+- `crates/protocol` — wire types, HLC, Ed25519/X25519/XChaCha20 crypto.
+- `crates/store` — SQLite schema, migrations, CRUD, reminder parser, outbox.
+
+Consumers:
+
+- `kurobar-relay` uses `kurobar-protocol`.
+- `kurobar-core` uses `kurobar-protocol` + `kurobar-store`.
+- `kurobar-mobile` uses `kurobar-store` (and protocol as needed).
+
+During development consumers use relative path dependencies. Pin a tag before
+publishing standalone binaries.
+
+## Verify
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
