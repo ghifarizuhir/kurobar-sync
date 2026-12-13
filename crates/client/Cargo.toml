@@ -1,0 +1,14 @@
+[package]
+name = "kurobar-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Sync client and engine for KuroBar desktop and Android"
+
+[dependencies]
+kurobar-protocol = { path = "../protocol" }
+kurobar-store = { path = "../store" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = "0.32"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

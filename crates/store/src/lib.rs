@@ -564,6 +564,16 @@ pub fn ensure_device_id(conn: &Connection) -> Result<String, String> {
     Ok(device_id)
 }
 
+/// Give this database a fresh device identity.
+///
+/// Unpairing uses this so a device that was revoked (or already registered)
+/// can join a space again instead of hitting `device already exists`.
+pub fn reset_device_id(conn: &Connection) -> Result<String, String> {
+    let device_id = format!("dev_{}", Uuid::now_v7());
+    set_state(conn, DEVICE_ID_KEY, &device_id)?;
+    Ok(device_id)
+}
+
 pub fn next_hlc(conn: &Connection, now_ms: i64) -> Result<Hlc, String> {
     let device_id = ensure_device_id(conn)?;
     let mut hlc = Hlc::new(
