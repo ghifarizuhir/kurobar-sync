@@ -7,9 +7,11 @@ use kurobar_protocol::{
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::config::{DeviceView, SyncConfig};
+use super::presence::SealedBlob;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PairingCreated {
@@ -95,6 +97,37 @@ pub struct AcceptedOp {
 pub struct UploadResponse {
     pub accepted: Vec<AcceptedOp>,
     pub duplicates: Vec<AcceptedOp>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StatusRecord {
+    pub device_id: String,
+    pub device_name: String,
+    pub platform: String,
+    pub kind: String,
+    pub nonce: String,
+    pub ciphertext: String,
+    pub sig: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommandRecord {
+    pub seq: i64,
+    pub command_id: String,
+    pub from_device_id: String,
+    pub target_device_id: String,
+    pub nonce: String,
+    pub ciphertext: String,
+    pub sig: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CommandsResponse {
+    pub commands: Vec<CommandRecord>,
+    pub next: i64,
+    pub has_more: bool,
 }
 
 pub struct RelayClient {
@@ -272,6 +305,24 @@ impl RelayClient {
         Ok(devices.into_iter().map(DeviceRaw::into_view).collect())
     }
 
+    /// Public Ed25519 keys of active (non-revoked) devices in the space.
+    pub async fn device_public_keys(
+        &self,
+        space_id: &str,
+    ) -> Result<HashMap<String, [u8; 32]>, String> {
+        let mut keys = HashMap::new();
+        for device in self.devices(space_id).await? {
+            if device.revoked_at.is_some() {
+                continue;
+            }
+            keys.insert(
+                device.id,
+                b64_to_32(&device.ed25519_pub, "device ed25519 key")?,
+            );
+        }
+        Ok(keys)
+    }
+
     pub async fn revoke_device(&self, space_id: &str, device_id: &str) -> Result<(), String> {
         let _: Value = self
             .auth_post(
@@ -299,6 +350,72 @@ impl RelayClient {
     ) -> Result<OpsResponse, String> {
         self.auth_get(&format!(
             "/v1/spaces/{space_id}/ops?since={since}&limit={limit}"
+        ))
+        .await
+    }
+
+    pub async fn put_status(
+        &self,
+        space_id: &str,
+        kind: &str,
+        updated_at: i64,
+        blob: &SealedBlob,
+    ) -> Result<(), String> {
+        let _: Value = self
+            .auth_post(
+                &format!("/v1/spaces/{space_id}/status"),
+                json!({
+                    "kind": kind,
+                    "updated_at": updated_at,
+                    "nonce": blob.nonce,
+                    "ciphertext": blob.ciphertext,
+                    "sig": blob.sig,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn statuses(&self, space_id: &str) -> Result<Vec<StatusRecord>, String> {
+        self.auth_get(&format!("/v1/spaces/{space_id}/status"))
+            .await
+    }
+
+    pub async fn post_command(
+        &self,
+        space_id: &str,
+        target_device_id: &str,
+        command_id: &str,
+        created_at: i64,
+        blob: &SealedBlob,
+    ) -> Result<i64, String> {
+        let response: Value = self
+            .auth_post(
+                &format!("/v1/spaces/{space_id}/commands"),
+                json!({
+                    "target_device_id": target_device_id,
+                    "command_id": command_id,
+                    "created_at": created_at,
+                    "nonce": blob.nonce,
+                    "ciphertext": blob.ciphertext,
+                    "sig": blob.sig,
+                }),
+            )
+            .await?;
+        response
+            .get("seq")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "command response missing seq".to_string())
+    }
+
+    pub async fn commands(
+        &self,
+        space_id: &str,
+        since: i64,
+        limit: i64,
+    ) -> Result<CommandsResponse, String> {
+        self.auth_get(&format!(
+            "/v1/spaces/{space_id}/commands?since={since}&limit={limit}"
         ))
         .await
     }

@@ -14,8 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use super::client::{pending_device_public, PairingStatusRaw, RelayClient};
 use super::config::{
-    encode, new_device_keys, new_space_key, JoinStart, PairingStatus, PendingDeviceView,
-    SyncConfig,
+    encode, new_device_keys, new_space_key, JoinStart, PairingStatus, PendingDeviceView, SyncConfig,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,13 +46,9 @@ pub fn parse_uri(uri: &str) -> Result<PairUri, String> {
             values.insert(key, value.to_string());
         }
     }
-    let relay_url = values
-        .remove("relay")
-        .ok_or("pairing URI missing relay")?;
+    let relay_url = values.remove("relay").ok_or("pairing URI missing relay")?;
     let pairing_id = values.remove("pair").ok_or("pairing URI missing pair")?;
-    let token = values
-        .remove("token")
-        .ok_or("pairing URI missing token")?;
+    let token = values.remove("token").ok_or("pairing URI missing token")?;
     if relay_url.trim().is_empty() || pairing_id.trim().is_empty() || token.trim().is_empty() {
         return Err("pairing URI has empty fields".into());
     }

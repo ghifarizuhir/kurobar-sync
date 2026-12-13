@@ -4,6 +4,7 @@
 //! - [`client`] is the authenticated relay HTTP client.
 //! - [`engine`] pumps the local outbox and applies pulled envelopes.
 //! - [`pairing`] implements the QR/manual-code join and host approval flow.
+//! - [`presence`] seals/opens ephemeral notch status and remote commands.
 //!
 //! The crate has no Tauri dependency so the same code runs on both platforms.
 
@@ -11,8 +12,16 @@ pub mod client;
 pub mod config;
 pub mod engine;
 pub mod pairing;
+pub mod presence;
 
 pub use client::RelayClient;
 pub use config::{SyncConfig, SyncReport, SyncStatus};
 pub use engine::{SyncEngine, CURSOR_KEY};
-pub use pairing::{approve_pending, ensure_host_config, parse_uri, pair_uri, JoinOutcome, JoinSession};
+pub use pairing::{
+    approve_pending, ensure_host_config, map_pairing_status, pair_uri, JoinOutcome, JoinSession,
+    PairUri,
+};
+pub use presence::{
+    open_command, open_status, seal_command, seal_status, MediaStatus, NotchPresence, RemoteAction,
+    RemoteCommand, SealedBlob, StatusPayload, VolumeStatus,
+};
