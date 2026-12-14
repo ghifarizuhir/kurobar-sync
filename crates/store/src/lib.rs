@@ -1075,6 +1075,53 @@ pub fn snooze_reminder_db(
     Ok(())
 }
 
+pub fn restore_reminder_db(conn: &mut Connection, id: i64, now_ts: i64) -> Result<(), String> {
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let (uuid, title, due_at, created_at, status): (String, String, i64, i64, String) = tx
+        .query_row(
+            "SELECT uuid, title, due_at, created_at, status FROM reminders
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Reminder not found".to_string())?;
+
+    if status == "active" {
+        return Ok(());
+    }
+
+    let hlc = next_hlc(&tx, now_ts.saturating_mul(1000))?;
+    tx.execute(
+        "UPDATE reminders
+         SET status = 'active', notified_at = NULL, hlc_wall = ?1, hlc_counter = ?2,
+             hlc_device = ?3, origin_device = ?4
+         WHERE id = ?5",
+        params![hlc.wall_ms, hlc.counter, hlc.device_id, hlc.device_id, id],
+    )
+    .map_err(|e| e.to_string())?;
+
+    let payload = serde_json::json!({
+        "title": title,
+        "due_at": due_at,
+        "status": "active",
+        "created_at": created_at,
+        "deleted": false,
+    });
+    enqueue_op(&tx, "reminder", &uuid, "upsert", payload, &hlc, now_ts)?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub fn dismiss_reminder_db(conn: &mut Connection, id: i64, now_ts: i64) -> Result<(), String> {
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let (uuid, title, due_at, created_at): (String, String, i64, i64) = tx
@@ -1607,6 +1654,16 @@ mod tests {
         dismiss_reminder_db(&mut conn, reminder.id, now + 120).unwrap();
         assert!(list_reminders_db(&conn, now + 120).unwrap().is_empty());
         assert_eq!(outbox_count(&conn), 3);
+
+        restore_reminder_db(&mut conn, reminder.id, now + 180).unwrap();
+        let restored = list_reminders_db(&conn, now + 180).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].status, "active");
+        assert_eq!(
+            list_reminders_db(&conn, now + 700).unwrap()[0].status,
+            "due"
+        );
+        assert_eq!(outbox_count(&conn), 4);
     }
 
     #[test]
