@@ -52,6 +52,40 @@ pub struct ReminderItem {
     pub origin_device: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ShelfItem {
+    pub id: i64,
+    pub uuid: String,
+    pub kind: String,
+    pub stored_name: String,
+    pub display_name: String,
+    pub thumb_name: Option<String>,
+    pub mime: Option<String>,
+    pub size_bytes: i64,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewShelfItem<'a> {
+    pub uuid: &'a str,
+    pub kind: &'a str,
+    pub stored_name: &'a str,
+    pub display_name: &'a str,
+    pub thumb_name: Option<&'a str>,
+    pub mime: Option<&'a str>,
+    pub size_bytes: i64,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShelfStats {
+    pub count: i64,
+    pub total_bytes: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParsedReminder {
     pub title: String,
@@ -144,6 +178,22 @@ const REMINDERS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS reminders (
     origin_device TEXT NOT NULL
 );";
 
+const SHELF_ITEMS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS shelf_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uuid TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('screenshot', 'file')),
+    stored_name TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    thumb_name TEXT,
+    mime TEXT,
+    size_bytes INTEGER NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shelf_items_created
+    ON shelf_items(created_at DESC);";
+
 const SYNC_TABLES_SQL: &str = "CREATE TABLE IF NOT EXISTS sync_outbox (
     op_id TEXT PRIMARY KEY,
     entity_type TEXT NOT NULL,
@@ -205,6 +255,8 @@ pub fn init_schema(conn: &mut Connection, now_ts: i64) -> Result<(), String> {
     conn.execute_batch(NOTE_ITEMS_TABLE_SQL)
         .map_err(|e| e.to_string())?;
     conn.execute_batch(REMINDERS_TABLE_SQL)
+        .map_err(|e| e.to_string())?;
+    conn.execute_batch(SHELF_ITEMS_TABLE_SQL)
         .map_err(|e| e.to_string())?;
     conn.execute_batch(SYNC_TABLES_SQL)
         .map_err(|e| e.to_string())?;
@@ -1558,6 +1610,175 @@ fn try_parse_hhmm(token: &str, now_ts: i64) -> Option<i64> {
     Some(target_ts)
 }
 
+fn validate_shelf_kind(kind: &str) -> Result<(), String> {
+    match kind {
+        "screenshot" | "file" => Ok(()),
+        _ => Err(format!("Unsupported shelf item kind: {kind}")),
+    }
+}
+
+fn row_to_shelf_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShelfItem> {
+    Ok(ShelfItem {
+        id: row.get(0)?,
+        uuid: row.get(1)?,
+        kind: row.get(2)?,
+        stored_name: row.get(3)?,
+        display_name: row.get(4)?,
+        thumb_name: row.get(5)?,
+        mime: row.get(6)?,
+        size_bytes: row.get(7)?,
+        width: row.get(8)?,
+        height: row.get(9)?,
+        created_at: row.get(10)?,
+    })
+}
+
+pub fn add_shelf_item_db(
+    conn: &Connection,
+    item: &NewShelfItem<'_>,
+    now_ts: i64,
+) -> Result<ShelfItem, String> {
+    validate_shelf_kind(item.kind)?;
+    conn.execute(
+        "INSERT INTO shelf_items
+            (uuid, kind, stored_name, display_name, thumb_name, mime,
+             size_bytes, width, height, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            item.uuid,
+            item.kind,
+            item.stored_name,
+            item.display_name,
+            item.thumb_name,
+            item.mime,
+            item.size_bytes,
+            item.width,
+            item.height,
+            now_ts
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(ShelfItem {
+        id: conn.last_insert_rowid(),
+        uuid: item.uuid.to_string(),
+        kind: item.kind.to_string(),
+        stored_name: item.stored_name.to_string(),
+        display_name: item.display_name.to_string(),
+        thumb_name: item.thumb_name.map(ToString::to_string),
+        mime: item.mime.map(ToString::to_string),
+        size_bytes: item.size_bytes,
+        width: item.width,
+        height: item.height,
+        created_at: now_ts,
+    })
+}
+
+pub fn add_shelf_items_db(
+    conn: &mut Connection,
+    items: &[NewShelfItem<'_>],
+    now_ts: i64,
+) -> Result<Vec<ShelfItem>, String> {
+    for item in items {
+        validate_shelf_kind(item.kind)?;
+    }
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut added = Vec::with_capacity(items.len());
+    for item in items {
+        tx.execute(
+            "INSERT INTO shelf_items
+                (uuid, kind, stored_name, display_name, thumb_name, mime,
+                 size_bytes, width, height, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                item.uuid,
+                item.kind,
+                item.stored_name,
+                item.display_name,
+                item.thumb_name,
+                item.mime,
+                item.size_bytes,
+                item.width,
+                item.height,
+                now_ts
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        added.push(ShelfItem {
+            id: tx.last_insert_rowid(),
+            uuid: item.uuid.to_string(),
+            kind: item.kind.to_string(),
+            stored_name: item.stored_name.to_string(),
+            display_name: item.display_name.to_string(),
+            thumb_name: item.thumb_name.map(ToString::to_string),
+            mime: item.mime.map(ToString::to_string),
+            size_bytes: item.size_bytes,
+            width: item.width,
+            height: item.height,
+            created_at: now_ts,
+        });
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(added)
+}
+
+pub fn list_shelf_items_db(conn: &Connection) -> Result<Vec<ShelfItem>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, uuid, kind, stored_name, display_name, thumb_name, mime,
+                    size_bytes, width, height, created_at
+             FROM shelf_items
+             ORDER BY created_at DESC, id DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], row_to_shelf_item)
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())
+}
+
+pub fn shelf_item_by_uuid_db(conn: &Connection, uuid: &str) -> Result<Option<ShelfItem>, String> {
+    conn.query_row(
+        "SELECT id, uuid, kind, stored_name, display_name, thumb_name, mime,
+                size_bytes, width, height, created_at
+         FROM shelf_items WHERE uuid = ?1",
+        params![uuid],
+        row_to_shelf_item,
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+pub fn remove_shelf_item_db(conn: &Connection, uuid: &str) -> Result<(), String> {
+    let changed = conn
+        .execute("DELETE FROM shelf_items WHERE uuid = ?1", params![uuid])
+        .map_err(|e| e.to_string())?;
+    if changed == 0 {
+        return Err("Shelf item not found".to_string());
+    }
+    Ok(())
+}
+
+pub fn clear_shelf_items_db(conn: &Connection) -> Result<(), String> {
+    conn.execute("DELETE FROM shelf_items", [])
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn shelf_stats_db(conn: &Connection) -> Result<ShelfStats, String> {
+    conn.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM shelf_items",
+        [],
+        |row| {
+            Ok(ShelfStats {
+                count: row.get(0)?,
+                total_bytes: row.get(1)?,
+            })
+        },
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1881,5 +2102,130 @@ mod tests {
             )
             .unwrap();
         assert_eq!(seq, Some(7));
+    }
+
+    #[test]
+    fn shelf_items_round_trip_in_newest_first_order() {
+        let (mut conn, now) = fresh();
+        let first = NewShelfItem {
+            uuid: "a",
+            kind: "screenshot",
+            stored_name: "a.png",
+            display_name: "shot-a.png",
+            thumb_name: Some("a.thumb.png"),
+            mime: Some("image/png"),
+            size_bytes: 10,
+            width: Some(4),
+            height: Some(3),
+        };
+        let second = NewShelfItem {
+            uuid: "b",
+            kind: "file",
+            stored_name: "b.pdf",
+            display_name: "report.pdf",
+            thumb_name: None,
+            mime: Some("application/pdf"),
+            size_bytes: 20,
+            width: None,
+            height: None,
+        };
+        add_shelf_items_db(&mut conn, &[first, second], now).unwrap();
+
+        let listed = list_shelf_items_db(&conn).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].uuid, "b");
+        assert_eq!(listed[1].uuid, "a");
+        assert_eq!(
+            shelf_stats_db(&conn).unwrap(),
+            ShelfStats {
+                count: 2,
+                total_bytes: 30
+            }
+        );
+    }
+
+    #[test]
+    fn shelf_remove_and_clear_cover_all_rows() {
+        let (conn, now) = fresh();
+        add_shelf_item_db(
+            &conn,
+            &NewShelfItem {
+                uuid: "a",
+                kind: "file",
+                stored_name: "a.bin",
+                display_name: "a.bin",
+                thumb_name: None,
+                mime: None,
+                size_bytes: 1,
+                width: None,
+                height: None,
+            },
+            now,
+        )
+        .unwrap();
+        remove_shelf_item_db(&conn, "a").unwrap();
+        assert!(list_shelf_items_db(&conn).unwrap().is_empty());
+        assert!(remove_shelf_item_db(&conn, "missing").is_err());
+
+        add_shelf_item_db(
+            &conn,
+            &NewShelfItem {
+                uuid: "b",
+                kind: "file",
+                stored_name: "b.bin",
+                display_name: "b.bin",
+                thumb_name: None,
+                mime: None,
+                size_bytes: 2,
+                width: None,
+                height: None,
+            },
+            now + 1,
+        )
+        .unwrap();
+        clear_shelf_items_db(&conn).unwrap();
+        assert!(list_shelf_items_db(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn shelf_batch_is_atomic_and_rejects_unknown_kind() {
+        let (mut conn, now) = fresh();
+        let ok = NewShelfItem {
+            uuid: "a",
+            kind: "file",
+            stored_name: "a.bin",
+            display_name: "a.bin",
+            thumb_name: None,
+            mime: None,
+            size_bytes: 1,
+            width: None,
+            height: None,
+        };
+        let bad = NewShelfItem {
+            uuid: "a",
+            kind: "file",
+            stored_name: "b.bin",
+            display_name: "b.bin",
+            thumb_name: None,
+            mime: None,
+            size_bytes: 1,
+            width: None,
+            height: None,
+        };
+        assert!(add_shelf_items_db(&mut conn, &[ok, bad], now).is_err());
+        assert!(list_shelf_items_db(&conn).unwrap().is_empty());
+
+        let unknown = NewShelfItem {
+            uuid: "c",
+            kind: "other",
+            stored_name: "c.bin",
+            display_name: "c.bin",
+            thumb_name: None,
+            mime: None,
+            size_bytes: 1,
+            width: None,
+            height: None,
+        };
+        assert!(add_shelf_item_db(&conn, &unknown, now).is_err());
     }
 }
