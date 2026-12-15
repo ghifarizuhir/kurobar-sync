@@ -839,7 +839,7 @@ pub fn add_note_item_db(
 ) -> Result<NoteItem, String> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
-        return Err("Note cannot be empty".into());
+        return Err("Enter some text for the note.".into());
     }
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -890,7 +890,7 @@ pub fn update_note_item_db(
 ) -> Result<NoteItem, String> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
-        return Err("Note cannot be empty".into());
+        return Err("Enter some text for the note.".into());
     }
 
     let tx = conn.transaction().map_err(|e| e.to_string())?;
@@ -1096,7 +1096,7 @@ pub fn snooze_reminder_db(
         )
         .optional()
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Reminder not found".to_string())?;
+        .ok_or_else(|| "This reminder is no longer available.".to_string())?;
 
     let hlc = next_hlc(&tx, now_ts.saturating_mul(1000))?;
     tx.execute(
@@ -1146,7 +1146,7 @@ pub fn restore_reminder_db(conn: &mut Connection, id: i64, now_ts: i64) -> Resul
         )
         .optional()
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Reminder not found".to_string())?;
+        .ok_or_else(|| "This reminder is no longer available.".to_string())?;
 
     if status == "active" {
         return Ok(());
@@ -1185,7 +1185,7 @@ pub fn dismiss_reminder_db(conn: &mut Connection, id: i64, now_ts: i64) -> Resul
         )
         .optional()
         .map_err(|e| e.to_string())?
-        .ok_or_else(|| "Reminder not found".to_string())?;
+        .ok_or_else(|| "This reminder is no longer available.".to_string())?;
 
     let hlc = next_hlc(&tx, now_ts.saturating_mul(1000))?;
     tx.execute(
@@ -1503,7 +1503,7 @@ pub fn parse_reminder_input(input: &str, now_ts: i64) -> Result<ParsedReminder, 
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err(
-            "Enter a time and reminder (e.g. \"20 min laundry\" or \"14:30 dentist\")".into(),
+            "Enter a time and reminder, for example \"20 min review\" or \"14:30 meeting\".".into(),
         );
     }
 
@@ -1528,7 +1528,7 @@ pub fn parse_reminder_input(input: &str, now_ts: i64) -> Result<ParsedReminder, 
         }
         let title = tokens[consumed..].join(" ").trim().to_string();
         if title.is_empty() {
-            return Err("Add a reminder title after the duration".into());
+            return Err("Add a reminder title after the duration, for example \"20 min review\".".into());
         }
         let due_at = now_ts + offset_secs;
         return Ok(ParsedReminder {
@@ -1541,7 +1541,7 @@ pub fn parse_reminder_input(input: &str, now_ts: i64) -> Result<ParsedReminder, 
     if let Some(due_at) = try_parse_hhmm(tokens[0], now_ts) {
         let title = tokens[1..].join(" ").trim().to_string();
         if title.is_empty() {
-            return Err("Add a reminder title after the time".into());
+            return Err("Add a reminder title after the time, for example \"14:30 meeting\".".into());
         }
         return Ok(ParsedReminder {
             title,
@@ -1550,7 +1550,7 @@ pub fn parse_reminder_input(input: &str, now_ts: i64) -> Result<ParsedReminder, 
         });
     }
 
-    Err("Format: \"20 min laundry\", \"5 menit lagi minum air\", or \"14:30 dentist\"".into())
+    Err("Format: \"20 min review\", \"5 menit lagi minum air\", or \"14:30 meeting\".".into())
 }
 
 fn try_parse_relative(tokens: &[&str]) -> Option<(i64, usize)> {
